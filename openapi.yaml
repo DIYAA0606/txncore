@@ -1,0 +1,587 @@
+openapi: 3.0.3
+info:
+  title: TxnCore API Gateway
+  description: |
+    TxnCore is a resilient, distributed financial ledger and transaction processing platform.
+    This OpenAPI document defines the complete API surface exposed through the central API Gateway,
+    including authentication, account querying, ACID-compliant money transfers, paginated history,
+    and user notifications.
+  version: 1.0.0
+  contact:
+    name: TxnCore Engineering Team
+
+servers:
+  - url: http://localhost:4000
+    description: Local API Gateway
+
+paths:
+  /auth/register:
+    post:
+      summary: Register a new user and create an initial account
+      tags:
+        - Authentication
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - username
+                - password
+              properties:
+                username:
+                  type: string
+                  pattern: '^[A-Za-z0-9_]+$'
+                  minLength: 3
+                  maxLength: 30
+                  example: alice_99
+                password:
+                  type: string
+                  minLength: 8
+                  example: securepassword123
+      responses:
+        '201':
+          description: User registered successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+                    description: JWT Bearer token
+                  user:
+                    $ref: '#/components/schemas/User'
+        '400':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Username already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/login:
+    post:
+      summary: Authenticate user credentials and retrieve JWT token
+      tags:
+        - Authentication
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - username
+                - password
+              properties:
+                username:
+                  type: string
+                  example: alice_99
+                password:
+                  type: string
+                  example: securepassword123
+      responses:
+        '200':
+          description: Authentication successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+                    description: JWT Bearer token
+                  user:
+                    $ref: '#/components/schemas/User'
+        '401':
+          description: Invalid username or password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /accounts/me:
+    get:
+      summary: List all accounts owned by the authenticated user
+      tags:
+        - Accounts
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: User accounts retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accounts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /accounts/{id}:
+    get:
+      summary: Get account details and balance (cached via Redis)
+      tags:
+        - Accounts
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Numeric account ID
+          schema:
+            type: integer
+          example: 101
+      responses:
+        '200':
+          description: Account details retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  account:
+                    $ref: '#/components/schemas/Account'
+                  cached:
+                    type: boolean
+                    description: True if retrieved from Redis cache
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden (user does not own this account)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /accounts/by-number/{accountNumber}:
+    get:
+      summary: Lookup an account by unique 12-character hex account number
+      tags:
+        - Accounts
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: accountNumber
+          in: path
+          required: true
+          description: 12-character uppercase hex account number
+          schema:
+            type: string
+          example: "3A4B5C6D7E8F"
+      responses:
+        '200':
+          description: Account found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  account:
+                    $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Account number not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /transactions/transfer:
+    post:
+      summary: Execute money transfer between accounts
+      description: |
+        Atomically transfers funds between accounts with pessimistic row-level locking,
+        idempotency validation, and worker-thread risk scoring.
+        Immediately invalidates Redis balance cache for both accounts upon completion.
+      tags:
+        - Transactions
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Unique client idempotency key (UUID/hash). Generated automatically if omitted.
+          schema:
+            type: string
+          example: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - fromAccountId
+                - toAccountId
+                - amountCents
+              properties:
+                fromAccountId:
+                  type: integer
+                  example: 101
+                toAccountId:
+                  type: integer
+                  example: 102
+                amountCents:
+                  type: integer
+                  minimum: 1
+                  maximum: 100000000
+                  example: 2500
+      responses:
+        '201':
+          description: Transfer executed successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    example: true
+                  transaction:
+                    type: object
+                    properties:
+                      id:
+                        type: integer
+                        example: 501
+                      status:
+                        type: string
+                        enum: [COMPLETED, FAILED]
+                        example: COMPLETED
+                  riskScore:
+                    type: integer
+                    description: Calculated transaction risk score (0-100)
+                    example: 85
+        '400':
+          description: Validation error or invalid transfer parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden (sender does not own source account)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Unprocessable Entity (e.g. Insufficient funds or invalid recipient)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: "Insufficient funds"
+                  reason:
+                    type: string
+                    example: "INSUFFICIENT_FUNDS"
+                  transaction:
+                    type: object
+                    properties:
+                      id:
+                        type: integer
+                      status:
+                        type: string
+                        example: "FAILED"
+
+  /accounts/{id}/transactions:
+    get:
+      summary: Get paginated transaction history for an account
+      tags:
+        - Transactions
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Account ID
+          schema:
+            type: integer
+          example: 101
+        - name: page
+          in: query
+          required: false
+          description: Page number (1-indexed)
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+          example: 1
+        - name: limit
+          in: query
+          required: false
+          description: Records per page
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 100
+          example: 10
+      responses:
+        '200':
+          description: Paginated transaction list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transactions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Transaction'
+                  total:
+                    type: integer
+                    example: 45
+                  page:
+                    type: integer
+                    example: 1
+                  limit:
+                    type: integer
+                    example: 10
+                  totalPages:
+                    type: integer
+                    example: 5
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /notifications:
+    get:
+      summary: List activity notifications for the authenticated user
+      tags:
+        - Notifications
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: List of notifications
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notifications:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Notification'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /notifications/{id}:
+    patch:
+      summary: Mark a notification as read/unread
+      tags:
+        - Notifications
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Notification ID
+          schema:
+            type: integer
+          example: 15
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - read
+              properties:
+                read:
+                  type: boolean
+                  example: true
+      responses:
+        '200':
+          description: Notification updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notification:
+                    $ref: '#/components/schemas/Notification'
+        '400':
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Notification not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /health:
+    get:
+      summary: API Gateway health check
+      tags:
+        - System
+      security: []
+      responses:
+        '200':
+          description: Gateway is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  service:
+                    type: string
+                    example: gateway
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Enter your JWT Bearer token obtained from `/auth/login` or `/auth/register`.
+
+  responses:
+    Unauthorized:
+      description: Unauthorized (missing, invalid, or expired JWT)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1
+        username:
+          type: string
+          example: alice_99
+
+    Account:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 101
+        account_number:
+          type: string
+          example: "3A4B5C6D7E8F"
+        balance_cents:
+          type: integer
+          description: Balance in integer cents ($10.50 = 1050)
+          example: 10500
+        currency:
+          type: string
+          example: USD
+        version:
+          type: integer
+          example: 3
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-08-27T18:00:00.000Z"
+
+    Transaction:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 501
+        idempotency_key:
+          type: string
+          example: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+        from_account_id:
+          type: integer
+          example: 101
+        to_account_id:
+          type: integer
+          example: 102
+        amount_cents:
+          type: integer
+          example: 2500
+        status:
+          type: string
+          enum: [COMPLETED, FAILED]
+          example: COMPLETED
+        failure_reason:
+          type: string
+          nullable: true
+          example: null
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-08-27T18:05:00.000Z"
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-08-27T18:05:01.000Z"
+
+    Notification:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 15
+        user_id:
+          type: integer
+          example: 1
+        message:
+          type: string
+          example: "Transfer of 2500 cents completed"
+        read:
+          type: boolean
+          example: false
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-08-27T18:05:01.000Z"
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: "Invalid credentials"
